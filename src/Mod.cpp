@@ -24,8 +24,16 @@ Entries resolveEntries(GameImage const& game, Byte* image) {
     using Setter = bool (BlockSource::*)(BlockPos const&, ::Block const&, int, std::shared_ptr<BlockActor>,
                                          ActorBlockSyncMessage const*, BlockChangeContext const&);
     e.baseSet = entry(static_cast<Setter>(&BlockSource::setBlock));
+#ifdef FBAM_END_SET_RVA
+    e.endSet = FBAM_END_SET_RVA;
+#else
     e.endSet = entry(&EndDecorationBlockSource::$setBlock);
+#endif
+#ifdef FBAM_FIXUP_RVA
+    e.fixup = FBAM_FIXUP_RVA;
+#else
     e.fixup = entry(&LevelChunk::_fixupCorruptedBlockActors);
+#endif
     return e;
 }
 } // namespace
