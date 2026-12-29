@@ -1,0 +1,7 @@
+{
+    "name": "FixBlockActorMagic",
+    "entry": "FixBlockActorMagic.dll",
+    "version": "1.0.0",
+    "type": "native",
+    "platform": "client"
+}

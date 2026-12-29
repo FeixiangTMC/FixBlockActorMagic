@@ -1,0 +1,23 @@
+#pragma once
+
+#include "../PatchSite.h"
+
+namespace magic::patches {
+
+// 跳过区块查询和大于 10 的判断。原函数在 0x0C567088 准备参数并转发给 BlockSource::setBlock。
+inline constexpr std::array endSetBlock{
+    makeSite<4>(
+        "EndDecorationBlockSource::setBlock", 0x0C567060,
+        {0x89, 0x44, 0x24, 0x50, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0x80, 0x40, 0x01, 0x00, 0x00, 0xFF, 0x15},
+        std::array<Byte, 3>{0xEB, 0x22, 0x90})
+};
+
+inline bool matchesSetBlockPath(Byte const* image) {
+    // 额外核对原来的比较、参数准备入口和最终的直接调用。
+    constexpr Byte gate[] = {0x3C, 0x0A, 0x76, 0x04, 0x31, 0xC0, 0xEB, 0x3D, 0x48, 0x8B, 0x84, 0x24, 0xA8, 0x00, 0x00, 0x00};
+    constexpr Byte call[] = {0xE8, 0x3B, 0x96, 0x81, 0xF6};
+    return std::memcmp(image + 0x0C567080, gate, sizeof(gate)) == 0
+        && std::memcmp(image + 0x0C5670C0, call, sizeof(call)) == 0;
+}
+
+} // namespace magic::patches
