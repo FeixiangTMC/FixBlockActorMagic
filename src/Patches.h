@@ -12,56 +12,28 @@
 
 namespace magic {
 
-// 按注册顺序启用，按相反顺序恢复。每个函数可以包含一个或多个修改位置。
-template <std::size_t... N>
-consteval auto collectSites(std::array<Site, N> const&... groups) {
-    std::array<Site, (N + ...)> result{};
-    auto next = result.begin();
-    ((next = std::copy(groups.begin(), groups.end(), next)), ...);
-    return result;
-}
-
-inline constexpr auto sites = collectSites(
-    patches::spawnMovingBlocks,
-    patches::tickBlockEntities,
-    patches::endSetBlock,
-    patches::fixupCorruptedBlockActors,
-    patches::decorationPostProcessChunk
-);
-
-static_assert([] {
-    for (auto const& s : sites) if (s.rva % 16 != 0) return false;
-    return true;
-}());
-
-inline bool matchesClient(Byte const* image) {
-    if (!image) return false;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(image);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
-        size_t(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) + sizeof(IMAGE_SECTION_HEADER) > 0x1000)
-        return false;
-    auto* pe = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(image + dos->e_lfanew);
-    if (pe->Signature != IMAGE_NT_SIGNATURE || pe->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64
-        || pe->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64)
-        || pe->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
-        || pe->FileHeader.TimeDateStamp != 0x6AA482FD || !pe->FileHeader.NumberOfSections)
-        return false;
-
-    // LeviLauncher can append sections. Validate the original .text layout, not total image size.
-    auto const* code = IMAGE_FIRST_SECTION(pe);
-    return std::memcmp(code->Name, ".text", 6) == 0
-        && (code->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0
-        && code->VirtualAddress == 0x1000 && code->Misc.VirtualSize == 0x0E5A5AB6
-        && pe->OptionalHeader.SizeOfImage >= code->VirtualAddress + code->Misc.VirtualSize;
+inline char const* discover(GameImage const& game, Entries const& entries, Plan& result) {
+    if (!game.text) return "invalid Windows x64 game image";
+    Plan plan{};
+    if (!patches::spawnMovingBlocks(game, entries, plan)) return "PistonBlockActor::_spawnMovingBlocks";
+    if (!patches::tickBlockEntities(game, entries, plan)) return "LevelChunk::tickBlockEntities";
+    if (!patches::endSetBlock(game, entries, plan)) return "EndDecorationBlockSource::setBlock";
+    if (!patches::fixupCorruptedBlockActors(game, entries, plan)) return "LevelChunk::_fixupCorruptedBlockActors";
+    if (!patches::decorationPostProcessChunk(game, entries, plan))
+        return "TheEndGenerator::decorationPostProcessChunk";
+    if (plan.used != plan.sites.size()) return "unexpected patch count";
+    result = plan;
+    return nullptr;
 }
 
 class Patches {
+    Plan plan{};
     struct State {
         bool owned{};
         DWORD restoreProtection{};
         bool pendingFlush{};
     };
-    std::array<State, sites.size()> state{};
+    std::array<State, std::tuple_size_v<decltype(plan.sites)>> state{};
 
     static bool finish(Byte* address, State& s) {
         DWORD ignored{};
@@ -74,7 +46,7 @@ class Patches {
 
     bool change(Byte* image, size_t i, bool enable) {
         auto& s = state[i];
-        auto const& site = sites[i];
+        auto const& site = plan.sites[i];
         auto* address = image + site.rva;
         if (!finish(address, s)) return false;
         if (s.owned == enable) return true;
@@ -86,9 +58,8 @@ class Patches {
         DWORD previous{};
         if (!VirtualProtect(address, sizeof(Block), PAGE_EXECUTE_READWRITE, &previous)) return false;
         s.restoreProtection = previous;
-        bool changed = _InterlockedCompareExchange128(
-            reinterpret_cast<volatile LONG64*>(address), desired[1], desired[0], expected.data()
-        ) != 0;
+        bool changed = _InterlockedCompareExchange128(reinterpret_cast<volatile LONG64*>(address), desired[1],
+                                                      desired[0], expected.data()) != 0;
         if (changed) {
             s.owned = enable;
             s.pendingFlush = true;
@@ -96,32 +67,46 @@ class Patches {
         return finish(address, s) && changed;
     }
 
-public:
+  public:
     // A null result means success. The returned name identifies a conflicting or unwritable site.
     char const* disable(Byte* image) {
         char const* failed = nullptr;
-        for (size_t i = sites.size(); i-- > 0;)
-            if (!change(image, i, false)) failed = sites[i].name;
+        for (size_t i = plan.used; i-- > 0;)
+            if (!change(image, i, false)) failed = plan.sites[i].name;
         return failed;
     }
 
-    char const* enable(Byte* image) {
-        if (!matchesClient(image) || !IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128))
-            return "Minecraft.Windows.exe 1.26.51.1 / CMPXCHG16B";
-        if (!patches::matchesDecorationChecks(image) || !patches::matchesSetBlockPath(image))
-            return "End decoration checks or setBlock forwarding path";
-        for (size_t i = 0; i < sites.size(); ++i) {
-            auto const& site = sites[i];
-            auto expected = state[i].owned ? site.patched : site.original;
-            if (std::memcmp(image + site.rva, expected.data(), expected.size()) != 0) return site.name;
+    char const* enable(Byte* image, GameImage const& game, Entries const& entries) {
+        if (!game.matchesLoadedImage(image)) return "loaded .text layout";
+        if (!IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128)) return "CMPXCHG16B";
+        if (plan.used) {
+            bool active = true;
+            for (std::size_t i = 0; i < plan.used; ++i) {
+                auto const& site = plan.sites[i];
+                if (state[i].owned && std::memcmp(image + site.rva, site.patched.data(), sizeof(Block)))
+                    return site.name;
+                active &= state[i].owned;
+            }
+            if (active) return nullptr;
+            for (auto const& s : state)
+                if (s.owned || s.pendingFlush || s.restoreProtection) return "incomplete restore";
         }
-        for (size_t i = 0; i < sites.size(); ++i) {
+        if (auto* failure = discover(game, entries, plan)) return failure;
+        // 全部通过后再写入，禁止在加载器或其他模组改过的指令上叠加修改。
+        for (auto const& site : plan.sites) {
+            auto r = site.context;
+            if (std::memcmp(image + site.rva, site.original.data(), sizeof(Block)) ||
+                std::memcmp(image + r.begin, game.data + r.begin, r.end - r.begin))
+                return site.name;
+        }
+        for (std::size_t i = 0; i < plan.used; ++i) {
             if (!change(image, i, true)) {
                 if (disable(image)) return "rollback failed; restart Minecraft";
-                return sites[i].name;
+                return plan.sites[i].name;
             }
         }
         return nullptr;
     }
+    Plan const& current() const { return plan; }
 };
 } // namespace magic

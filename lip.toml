@@ -1,0 +1,20 @@
+format = 4
+id = "github.com/FeixiangTMC/FixBlockActorMagic"
+version = "1.0.1"
+
+[info]
+name = "FixBlockActorMagic"
+description = "修复基岩版 1.26.51.1 的方块实体魔法相关特性。Restores block entity behavior in Minecraft Bedrock 1.26.51.1 for Windows x64."
+tags = ["utility"]
+
+[[variants.""]]
+side = "client"
+platform = "win-x64"
+
+[variants."".deps]
+"github.com/LiteLDev/LeviLamina#client" = "26.51.9"
+
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/FixBlockActorMagic-1.0.1-MC1.26.51.1-win-x64.zip"]
+place = [{ src = "FixBlockActorMagic/", dest = "mods/FixBlockActorMagic/" }]
